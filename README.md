@@ -1,4 +1,4 @@
-# LingBot-Map-v2 Wind Blade Internal Mapping — Desktop Application
+# Zeitview Internal 3D
 
 Native GUI application for feeding **Insta360** (or any RGB) video frames into [LingBot-Map-v2](https://github.com/Robbyant/lingbot-map-v2) for streaming 3D reconstruction of wind turbine blade interiors and other large constructs.
 
@@ -32,7 +32,7 @@ The window opens with two tabs:
 
 ## Files
 
-- `blade_mapper_gui.py` — Desktop GUI application (recommended)
+- `blade_mapper_gui.py` — Zeitview Internal 3D desktop application (recommended)
 - `preprocess_insta360.py` — Underlying processing library (also usable from CLI if needed)
 - `app.py` — Optional Streamlit web UI
 - `requirements.txt`
@@ -44,5 +44,9 @@ The window opens with two tabs:
 - 4 perspective views per equirect frame usually give good wall coverage inside the cavity.
 - Additional ordinary RGB images can be mixed into the same output folder (natural filename order).
 - The model is causal/streaming and works well with a live crawler trajectory.
+
+## License and attribution
+
+Reconstruction powered by [LingBot-Map-v2](https://github.com/Robbyant/lingbot-map-v2) (CC BY-NC 4.0). Copyright 2026 The Robbyant Team Authors. The Robbyant Team licenses its original code and Geometric Streaming Base Model weights under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) for non-commercial use only. The model is provided as-is, without warranties. Zeitview Internal 3D does not modify the LingBot-Map-v2 model weights.
 
 Model license: CC BY-NC 4.0 (non-commercial).

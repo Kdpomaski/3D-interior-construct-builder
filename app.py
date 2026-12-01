@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Bolt-on Streamlit app for Wind Blade / Internal Structure Mapping
-using LingBot-Map-v2.
+Zeitview Internal 3D — Streamlit app for internal structure mapping.
+
+Prepares frames for LingBot-Map-v2 reconstruction.
 
 Upload an Insta360 video (or a zip of RGB images), extract frames,
 optionally convert 360° equirectangular to perspective views,
@@ -25,6 +26,8 @@ import numpy as np
 import streamlit as st
 from PIL import Image
 
+from branding import APP_NAME, CREDIT_LINE, CREDIT_NOTICE
+
 # Import the preprocessor functions
 from preprocess_insta360 import (
     extract_frames_from_video,
@@ -32,8 +35,8 @@ from preprocess_insta360 import (
     HAS_PY360,
 )
 
-st.set_page_config(page_title="LingBot Wind Blade Mapper", layout="wide")
-st.title("LingBot-Map-v2 · Wind Blade Internal Mapping Demo")
+st.set_page_config(page_title=APP_NAME, layout="wide")
+st.title(APP_NAME)
 st.markdown("""
 **Use case:** Feed Insta360 video frames (or other RGB sequences) into the
 [LingBot-Map-v2](https://github.com/Robbyant/lingbot-map-v2) geometric streaming model
@@ -118,7 +121,7 @@ if uploaded and st.button("Process Frames"):
                 st.download_button(
                     "Download RGB frames (.zip)",
                     f.read(),
-                    file_name="lingbot_input_frames.zip",
+                    file_name="zeitview_internal_3d_frames.zip",
                     mime="application/zip",
                 )
 
@@ -157,3 +160,7 @@ st.info("""
 - Secondary RGB media (phone photos, drone exterior shots, etc.) can be added to the same ordered folder to help complete the construct.
 - Model is CC BY-NC 4.0 (non-commercial). GPU with BF16 support recommended.
 """)
+
+st.markdown("---")
+st.caption(CREDIT_LINE)
+st.text(CREDIT_NOTICE)

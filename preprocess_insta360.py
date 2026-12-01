@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Wind Blade Mapping Preprocessor for LingBot-Map-v2
+Zeitview Internal 3D preprocessor for LingBot-Map-v2
 
 Extracts RGB frames from Insta360 (or any) video and optionally generates
 perspective views from equirectangular 360° frames.

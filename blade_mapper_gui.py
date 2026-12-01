@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LingBot-Map-v2 Wind Blade Mapper — Desktop GUI Application
+Zeitview Internal 3D — Desktop GUI Application
 
 Native Tkinter application for:
 1. Loading Insta360 (or any) video / image folder
@@ -21,6 +21,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 
+from branding import APP_NAME, CREDIT_LINE, CREDIT_NOTICE
 from run_progress import (
     count_sampled_frames,
     frame_sample_step,
@@ -48,9 +49,9 @@ except Exception as e:
 class BladeMapperApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("LingBot Wind Blade Mapper")
-        self.geometry("900x740")
-        self.minsize(800, 640)
+        self.title(APP_NAME)
+        self.geometry("920x800")
+        self.minsize(820, 700)
 
         # State
         self.video_path = tk.StringVar()
@@ -75,13 +76,20 @@ class BladeMapperApp(tk.Tk):
 
         self._build_ui()
         self._schedule_drain()
-        self._log("Ready. Select a video or image folder to begin.")
+        self._log(f"{APP_NAME} ready. Select a video or image folder to begin.")
 
         if not PREPROCESS_OK:
             self._log(f"WARNING: Preprocessor imports failed: {PREPROCESS_ERROR}")
             self._log("Install dependencies: pip install opencv-python-headless pillow py360convert")
 
     def _build_ui(self):
+        header = ttk.Frame(self)
+        header.pack(fill=tk.X, padx=10, pady=(10, 0))
+        self.header_label = ttk.Label(
+            header, text=APP_NAME, font=("TkDefaultFont", 16, "bold")
+        )
+        self.header_label.pack(anchor=tk.W)
+
         # Notebook tabs
         nb = ttk.Notebook(self)
         nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -101,6 +109,16 @@ class BladeMapperApp(tk.Tk):
         log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
         self.log = scrolledtext.ScrolledText(log_frame, height=8, state=tk.DISABLED)
         self.log.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        foot = ttk.Frame(self)
+        foot.pack(fill=tk.X, padx=10, pady=(0, 8))
+        self.credit_label = ttk.Label(
+            foot, text=CREDIT_LINE, justify=tk.LEFT, wraplength=760
+        )
+        self.credit_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(foot, text="Model license…", command=self._show_license).pack(
+            side=tk.RIGHT, padx=(8, 0)
+        )
 
     def _build_input_tab(self, parent):
         # Video
@@ -130,7 +148,7 @@ class BladeMapperApp(tk.Tk):
         ttk.Entry(opt, textvariable=self.max_frames, width=8).grid(row=2, column=3, sticky=tk.W)
 
         # Output
-        out = ttk.LabelFrame(parent, text="Output Folder (RGB frames for LingBot)")
+        out = ttk.LabelFrame(parent, text="Output Folder (RGB frames for reconstruction)")
         out.pack(fill=tk.X, padx=10, pady=5)
         ttk.Entry(out, textvariable=self.output_dir, width=70).pack(side=tk.LEFT, padx=5, pady=5)
         ttk.Button(out, text="Browse…", command=self._browse_output).pack(side=tk.LEFT, padx=5)
@@ -214,6 +232,9 @@ class BladeMapperApp(tk.Tk):
         )
         if path:
             self.config_path.set(path)
+
+    def _show_license(self):
+        messagebox.showinfo(f"{APP_NAME} — model license", CREDIT_NOTICE)
 
     def _log(self, msg):
         self.log.configure(state=tk.NORMAL)

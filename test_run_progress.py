@@ -57,6 +57,27 @@ def write_sample_video(directory, frames=12, fps=10.0):
     raise AssertionError("Could not write a sample video: " + "; ".join(errors))
 
 
+class CreditTests(unittest.TestCase):
+    def test_readme_streamlit_and_branding_keep_the_license_notice(self):
+        root = Path(__file__).resolve().parent
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        streamlit = (root / "app.py").read_text(encoding="utf-8")
+        notice = (root / "branding.py").read_text(encoding="utf-8")
+        self.assertTrue(readme.startswith("# Zeitview Internal 3D\n"))
+        self.assertIn("Model license: CC BY-NC 4.0 (non-commercial).", readme)
+        self.assertIn("Copyright 2026 The Robbyant Team Authors.", readme)
+        self.assertIn("https://github.com/Robbyant/lingbot-map-v2", readme)
+        self.assertIn("https://creativecommons.org/licenses/by-nc/4.0/", readme)
+        self.assertIn("non-commercial", readme.lower())
+        self.assertIn("as-is, without warranties", readme)
+        self.assertIn("Model is CC BY-NC 4.0 (non-commercial).", streamlit)
+        self.assertIn("Zeitview Internal 3D", notice)
+        self.assertIn(
+            "Reconstruction powered by LingBot-Map-v2 (CC BY-NC 4.0)", notice
+        )
+        self.assertIn("Model license: CC BY-NC 4.0 (non-commercial).", notice)
+
+
 class DurationTests(unittest.TestCase):
     def test_format_duration(self):
         self.assertEqual(format_duration(0), "0s")
@@ -284,6 +305,19 @@ class GuiProgressTests(unittest.TestCase):
 
     def _button_enabled(self, app):
         return "disabled" not in str(app.process_btn.cget("state"))
+
+    def test_window_title_header_and_footer_credit(self):
+        from branding import APP_NAME, CREDIT_LINE, CREDIT_NOTICE
+
+        self.assertEqual(self.app.title(), APP_NAME)
+        self.assertEqual(self.app.header_label.cget("text"), APP_NAME)
+        self.assertEqual(self.app.credit_label.cget("text"), CREDIT_LINE)
+        self.assertIn("Reconstruction powered by LingBot-Map-v2 (CC BY-NC 4.0)", CREDIT_LINE)
+        self.assertIn("Copyright 2026 The Robbyant Team Authors.", CREDIT_LINE)
+        self.assertIn("Non-commercial", CREDIT_LINE)
+        self.assertIn("https://github.com/Robbyant/lingbot-map-v2", CREDIT_LINE)
+        self.assertIn("without warranties", CREDIT_LINE)
+        self.assertIn("Model license: CC BY-NC 4.0 (non-commercial).", CREDIT_NOTICE)
 
     def test_bar_starts_determinate_and_unknown_total_stays_at_zero_until_done(self):
         app = self._app()
