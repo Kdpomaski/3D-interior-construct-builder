@@ -399,7 +399,7 @@ class GuiProgressTests(unittest.TestCase):
         gui = getattr(cls, "gui", None)
         app = getattr(cls, "app", None)
         if app is not None:
-            for thread_name in ("_worker", "_run_thread"):
+            for thread_name in ("_worker", "_run_thread", "_download_thread"):
                 worker = getattr(app, thread_name, None)
                 if worker is not None:
                     worker.join(timeout=5)
@@ -426,13 +426,18 @@ class GuiProgressTests(unittest.TestCase):
         gui.equirect_to_perspectives = cls._orig_equirect
 
     def _app(self):
-        worker = getattr(self.app, "_worker", None)
-        if worker is not None:
-            worker.join(timeout=5)
+        for thread_name in ("_worker", "_download_thread"):
+            worker = getattr(self.app, thread_name, None)
+            if worker is not None:
+                worker.join(timeout=5)
         self.messages.clear()
         self.app.progress_text.set("Idle")
         self.app.progress.configure(value=0)
         self.app.process_btn.configure(state="normal")
+        if hasattr(self.app, "download_btn"):
+            self.app.download_btn.configure(state="normal")
+            self.app.download_progress_text.set("Idle")
+            self.app.download_progress.configure(value=0)
         return self.app
 
     def _pump_until(self, app, predicate, timeout=30):
@@ -639,6 +644,87 @@ class GuiProgressTests(unittest.TestCase):
             self._pump_until(app, lambda: self._button_enabled(app))
             self.assertTrue(app.progress_text.get().startswith("Failed"))
             self.assertTrue(any(kind == "error" for kind, _t, _m in self.messages))
+
+    def test_model_folder_follows_lingbot_until_the_user_chooses_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self._app()
+            app._model_dir_is_auto = True
+            app.lingbot_dir.set(str(root / "LingBot"))
+            self.assertEqual(
+                Path(app.model_dir.get()),
+                root / "LingBot" / "checkpoints" / "base-streaming",
+            )
+            custom = root / "custom-models"
+            app.model_dir.set(str(custom))
+            app.lingbot_dir.set(str(root / "Other"))
+            self.assertEqual(Path(app.model_dir.get()), custom)
+
+    def test_download_skips_valid_files_and_fills_checkpoint_fields(self):
+        import hashlib
+        import json
+
+        import model_download
+
+        payload = b"already-downloaded"
+        digest = hashlib.sha256(payload).hexdigest()
+        previous = model_download.PUBLISHED_WEIGHTS_SHA256
+        model_download.PUBLISHED_WEIGHTS_SHA256 = digest
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "base-streaming"
+                dest.mkdir()
+                config = dest / "config.json"
+                weights = dest / "model_weights.pt"
+                config.write_text(json.dumps({"sha256": digest}), encoding="utf-8")
+                weights.write_bytes(payload)
+                app = self._app()
+                app.model_dir.set(str(dest))
+                app.checkpoint.set("")
+                app.config_path.set("")
+                self.messages.clear()
+                app._start_model_download()
+                self._pump_until(
+                    app,
+                    lambda: "disabled" not in str(app.download_btn.cget("state"))
+                    and app.checkpoint.get() == str(weights.resolve()),
+                )
+                self.assertEqual(app.config_path.get(), str(config.resolve()))
+                self.assertTrue(app.download_progress_text.get().startswith("100%"))
+                self.assertIn("MB", app.download_progress_text.get())
+                info = " ".join(msg for kind, _t, msg in self.messages if kind == "info")
+                self.assertIn("SHA-256", info)
+                self.assertIn(str(dest), info)
+        finally:
+            model_download.PUBLISHED_WEIGHTS_SHA256 = previous
+
+    def test_download_failure_keeps_the_gui_usable(self):
+        import model_download
+
+        def fail_download(*_args, **_kwargs):
+            raise model_download.ModelDownloadError(
+                "Could not reach Hugging Face. Check the network connection and try again."
+            )
+
+        previous = model_download.perform_model_download
+        model_download.perform_model_download = fail_download
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = self._app()
+                app.model_dir.set(str(Path(tmp) / "models"))
+                app.checkpoint.set("keep-this.pt")
+                self.messages.clear()
+                app._start_model_download()
+                self._pump_until(
+                    app,
+                    lambda: "disabled" not in str(app.download_btn.cget("state"))
+                    and app.download_progress_text.get().startswith("Failed"),
+                )
+                self.assertEqual(app.checkpoint.get(), "keep-this.pt")
+                self.assertIn("Hugging Face", app.download_progress_text.get())
+                self.assertTrue(any(kind == "error" for kind, _t, _m in self.messages))
+        finally:
+            model_download.perform_model_download = previous
 
 
 if __name__ == "__main__":

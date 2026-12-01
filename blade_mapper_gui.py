@@ -21,7 +21,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 
+import model_download
 from branding import APP_NAME, CREDIT_LINE, CREDIT_NOTICE
+from model_download import (
+    default_model_dir,
+    download_progress_snapshot,
+    friendly_download_error,
+)
 from run_progress import (
     build_lingbot_command,
     count_sampled_frames,
@@ -57,8 +63,8 @@ class BladeMapperApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("920x800")
-        self.minsize(820, 700)
+        self.geometry("960x920")
+        self.minsize(860, 780)
 
         # State
         saved_settings = load_settings()
@@ -79,6 +85,13 @@ class BladeMapperApp(tk.Tk):
         self.config_path = tk.StringVar()
         self.lingbot_dir = tk.StringVar()
         self.recon_status_text = tk.StringVar(value="Idle")
+        saved_model_dir = str(saved_settings.get("model_download_dir") or "").strip()
+        self._model_dir_is_auto = not saved_model_dir
+        self._model_dir_internal = False
+        self.model_dir = tk.StringVar(
+            value=saved_model_dir or str(default_model_dir(""))
+        )
+        self.download_progress_text = tk.StringVar(value="Idle")
 
         self.equirect = tk.BooleanVar(value=True)
         self.interval = tk.DoubleVar(value=1.0)
@@ -92,11 +105,16 @@ class BladeMapperApp(tk.Tk):
         self._ui_queue = queue.Queue()
         self._drain_after = None
         self._worker = None
+        self._download_thread = None
+        self._download_last_post = 0.0
+        self._download_last_percent = None
 
         self._build_ui()
         self._schedule_drain()
         self.output_dir.trace_add("write", self._save_output_settings)
         self.reconstruction_output_dir.trace_add("write", self._save_output_settings)
+        self.lingbot_dir.trace_add("write", self._on_lingbot_dir_changed)
+        self.model_dir.trace_add("write", self._on_model_dir_edited)
         self._log(f"{APP_NAME} ready. Select a video or image folder to begin.")
 
         if not PREPROCESS_OK:
@@ -195,6 +213,42 @@ class BladeMapperApp(tk.Tk):
         ttk.Entry(f, textvariable=self.lingbot_dir, width=70).pack(side=tk.LEFT, padx=5, pady=5)
         ttk.Button(f, text="Browse…", command=self._browse_lingbot).pack(side=tk.LEFT, padx=5)
 
+        model = ttk.LabelFrame(
+            parent,
+            text="LingBot-Map-v2 base model (config.json and model_weights.pt)",
+        )
+        model.pack(fill=tk.X, padx=10, pady=5)
+        model_row = ttk.Frame(model)
+        model_row.pack(fill=tk.X, padx=5, pady=(5, 0))
+        self.download_btn = ttk.Button(
+            model_row, text="Download model", command=self._start_model_download
+        )
+        self.download_btn.pack(side=tk.LEFT, padx=5)
+        ttk.Entry(model_row, textvariable=self.model_dir, width=62).pack(
+            side=tk.LEFT, padx=5, pady=5
+        )
+        ttk.Button(model_row, text="Browse…", command=self._browse_model_dir).pack(
+            side=tk.LEFT, padx=5
+        )
+        ttk.Label(
+            model,
+            text=(
+                "Downloads the Geometric Streaming Base Model from Hugging Face "
+                "(robbyant/lingbot-map-v2-base-streaming). "
+                "Uses download_model.py in the LingBot directory when that script is present. "
+                "A valid download already in this folder is kept."
+            ),
+            wraplength=840,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=10, pady=(0, 2))
+        self.download_progress = ttk.Progressbar(
+            model, mode="determinate", maximum=100, value=0
+        )
+        self.download_progress.pack(fill=tk.X, padx=10, pady=(2, 0))
+        ttk.Label(model, textvariable=self.download_progress_text).pack(
+            anchor=tk.W, padx=10, pady=(2, 6)
+        )
+
         f2 = ttk.LabelFrame(parent, text="Model checkpoint (.pt)")
         f2.pack(fill=tk.X, padx=10, pady=5)
         ttk.Entry(f2, textvariable=self.checkpoint, width=70).pack(side=tk.LEFT, padx=5, pady=5)
@@ -278,10 +332,32 @@ class BladeMapperApp(tk.Tk):
                 {
                     "frames_output_dir": self.output_dir.get().strip(),
                     "reconstruction_output_dir": self.reconstruction_output_dir.get().strip(),
+                    "model_download_dir": self.model_dir.get().strip(),
                 }
             )
         except OSError as exc:
             self._log(f"Could not remember output folders: {exc}")
+
+    def _browse_model_dir(self):
+        path = filedialog.askdirectory(title="Select model download folder")
+        if path:
+            self._model_dir_is_auto = False
+            self.model_dir.set(path)
+
+    def _on_model_dir_edited(self, *_args):
+        if self._model_dir_internal:
+            return
+        self._model_dir_is_auto = False
+        self._save_output_settings()
+
+    def _on_lingbot_dir_changed(self, *_args):
+        if self._model_dir_is_auto:
+            self._model_dir_internal = True
+            try:
+                self.model_dir.set(str(default_model_dir(self.lingbot_dir.get())))
+            finally:
+                self._model_dir_internal = False
+        self._save_output_settings()
 
     def _browse_lingbot(self):
         path = filedialog.askdirectory(title="LingBot-Map-v2 root directory")
@@ -544,6 +620,110 @@ class BladeMapperApp(tk.Tk):
         self.process_btn.configure(state=tk.NORMAL)
         self._log(f"ERROR: {message}")
         messagebox.showerror("Processing Failed", message)
+
+    def _apply_download_progress(self, snap):
+        if str(self.download_progress.cget("mode")) != "determinate":
+            self.download_progress.stop()
+            self.download_progress.configure(mode="determinate", maximum=100)
+        if snap.get("finished"):
+            value = 100
+        elif snap["percent"] is None:
+            value = 0
+        else:
+            value = snap["percent"]
+        self.download_progress.configure(value=value)
+        self.download_progress_text.set(snap["label"])
+
+    def _publish_download(self, done, total, start, *, force=False, finished=False):
+        snap = download_progress_snapshot(
+            done, total, time.monotonic() - start, finished=finished
+        )
+        now = time.monotonic()
+        if (
+            not force
+            and not finished
+            and snap["percent"] == self._download_last_percent
+            and (now - self._download_last_post) < 0.05
+        ):
+            return
+        self._download_last_post = now
+        self._download_last_percent = snap["percent"]
+        self._on_ui(lambda s=snap: self._apply_download_progress(s))
+
+    def _start_model_download(self):
+        destination = self.model_dir.get().strip()
+        if not destination:
+            messagebox.showwarning("No Folder", "Choose a folder for the model files.")
+            return
+        lingbot = self.lingbot_dir.get().strip()
+        self.download_btn.configure(state=tk.DISABLED)
+        self.download_progress.stop()
+        self.download_progress.configure(mode="determinate", maximum=100, value=0)
+        self.download_progress_text.set("Starting…")
+        self._download_last_post = 0.0
+        self._download_last_percent = None
+        self._download_thread = threading.Thread(
+            target=self._download_model,
+            args=(destination, lingbot),
+            daemon=True,
+        )
+        self._download_thread.start()
+
+    def _download_model(self, destination, lingbot):
+        start = time.monotonic()
+
+        def on_progress(done, total):
+            self._publish_download(done, total, start)
+
+        try:
+            result = model_download.perform_model_download(
+                destination,
+                lingbot,
+                on_progress,
+                executable=sys.executable,
+            )
+            weight_size = Path(result["weights"]).stat().st_size
+            config_size = Path(result["config"]).stat().st_size
+            total_size = weight_size + config_size
+            self._publish_download(
+                total_size, total_size, start, force=True, finished=True
+            )
+        except Exception as exc:
+            self._on_ui(lambda msg=friendly_download_error(exc): self._model_download_failed(msg))
+            return
+        self._on_ui(lambda r=result: self._model_download_succeeded(r))
+
+    def _model_download_succeeded(self, result):
+        weights = Path(result["weights"]).resolve()
+        config = Path(result["config"]).resolve()
+        self.checkpoint.set(str(weights))
+        self.config_path.set(str(config))
+        self.download_btn.configure(state=tk.NORMAL)
+        if result.get("skipped"):
+            message = (
+                f"Model files are already downloaded and the SHA-256 matches.\n{weights.parent}"
+            )
+            self._log(message.replace("\n", " "))
+        else:
+            message = (
+                "Model downloaded and verified.\n"
+                f"Checkpoint: {weights}\nConfig: {config}"
+            )
+            self._log(
+                f"Model downloaded and verified. Checkpoint: {weights} Config: {config}"
+            )
+        messagebox.showinfo("Model download", message)
+
+    def _model_download_failed(self, message):
+        try:
+            self.download_progress.stop()
+            self.download_progress.configure(mode="determinate")
+        except tk.TclError:
+            return
+        self.download_progress_text.set(f"Failed — {message}")
+        self.download_btn.configure(state=tk.NORMAL)
+        self._log(f"ERROR: {message}")
+        messagebox.showerror("Model download failed", message)
 
     def _run_inference(self):
         self._launch_lingbot("infer.py")

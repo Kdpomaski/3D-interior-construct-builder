@@ -21,6 +21,7 @@ The window opens with two tabs:
 
 2. **Run Reconstruction**  
    - Point to your LingBot-Map-v2 directory, the model checkpoint (`model_weights.pt`), and `config.json`.  
+   - Click **Download model** to fetch the Geometric Streaming Base Model (`config.json` and `model_weights.pt`) from Hugging Face ([robbyant/lingbot-map-v2-base-streaming](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming)). When the LingBot directory contains `download_model.py`, that script is used so the download is checked with its SHA-256. Otherwise the app downloads the two files directly and checks the published SHA-256. The default folder is `<LingBot directory>/checkpoints/base-streaming` (or a folder you pick). A download that already matches the checksum is kept. The checkpoint and config fields fill in when the download finishes. Progress shows percent, megabytes, and time remaining.  
    - Choose a reconstruction output folder. Each inference run writes a new subfolder of results there (poses, depth, and the run manifest). Viewer screenshots, GLB meshes, and videos are saved in a new subfolder of the same folder. The folder is created if it is missing.  
    - Click **Run Inference** or **Launch Interactive Viewer**.  
    - The viewer opens in your browser at `http://localhost:8080`. When a run finishes, the app shows the folder where results or exports were saved. The last frame folder and reconstruction folder are remembered.
@@ -29,7 +30,8 @@ The window opens with two tabs:
 
 - Python 3.10+
 - For preprocessing: `opencv-python-headless`, `pillow`, `py360convert` (included in requirements.txt)
-- For reconstruction: NVIDIA GPU with CUDA 12.8, the full LingBot-Map-v2 environment, and downloaded model weights.
+- For the model download: `huggingface_hub` (included in requirements.txt; the Download model button installs it with this Python if it is missing)
+- For reconstruction: NVIDIA GPU with CUDA 12.8, the full LingBot-Map-v2 environment, and the downloaded base-model weights.
 
 ## Files
 
