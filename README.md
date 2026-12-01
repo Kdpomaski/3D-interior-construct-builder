@@ -7,7 +7,6 @@ No command-line steps required for normal use.
 ## Quick Start (GUI)
 
 ```bash
-cd windblade_demo
 pip install -r requirements.txt
 python blade_mapper_gui.py
 ```
@@ -17,7 +16,8 @@ The window opens with two tabs:
 1. **Input & Process**  
    - Select an Insta360 video (or a folder of images).  
    - Enable “360° equirectangular” to generate multiple perspective views per frame.  
-   - Choose output folder and click **Process Frames**.
+   - Choose output folder and click **Process Frames**.  
+   - The progress bar shows percent complete, frames done / total, and estimated time remaining. If a video does not report its length, the label counts saved frames and elapsed time until the run finishes at 100%.
 
 2. **Run Reconstruction**  
    - Point to your LingBot-Map-v2 directory, the model checkpoint (`model_weights.pt`), and `config.json`.  

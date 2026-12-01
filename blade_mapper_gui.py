@@ -12,19 +12,29 @@ No command-line required for normal use. Double-click or run:
     python blade_mapper_gui.py
 """
 
-import os
+import queue
 import sys
 import threading
 import subprocess
+import time
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
+
+from run_progress import (
+    count_sampled_frames,
+    frame_sample_step,
+    list_input_images,
+    output_frame_total,
+    progress_snapshot,
+)
 
 # Try to import preprocessor
 try:
     from preprocess_insta360 import (
         extract_frames_from_video,
         equirect_to_perspectives,
+        probe_video_metadata,
         HAS_PY360,
     )
     import cv2
@@ -39,8 +49,8 @@ class BladeMapperApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("LingBot Wind Blade Mapper")
-        self.geometry("900x700")
-        self.minsize(800, 600)
+        self.geometry("900x740")
+        self.minsize(800, 640)
 
         # State
         self.video_path = tk.StringVar()
@@ -56,7 +66,15 @@ class BladeMapperApp(tk.Tk):
         self.fov = tk.DoubleVar(value=90.0)
         self.max_frames = tk.IntVar(value=200)
 
+        self.progress_text = tk.StringVar(value="Idle")
+        self._last_post = 0.0
+        self._last_percent = None
+        self._ui_queue = queue.Queue()
+        self._drain_after = None
+        self._worker = None
+
         self._build_ui()
+        self._schedule_drain()
         self._log("Ready. Select a video or image folder to begin.")
 
         if not PREPROCESS_OK:
@@ -117,13 +135,18 @@ class BladeMapperApp(tk.Tk):
         ttk.Entry(out, textvariable=self.output_dir, width=70).pack(side=tk.LEFT, padx=5, pady=5)
         ttk.Button(out, text="Browse…", command=self._browse_output).pack(side=tk.LEFT, padx=5)
 
-        # Process button
+        # Process button and determinate progress
         btn_frame = ttk.Frame(parent)
-        btn_frame.pack(fill=tk.X, padx=10, pady=10)
+        btn_frame.pack(fill=tk.X, padx=10, pady=(10, 0))
         self.process_btn = ttk.Button(btn_frame, text="Process Frames", command=self._start_process)
         self.process_btn.pack(side=tk.LEFT, padx=5)
-        self.progress = ttk.Progressbar(btn_frame, mode="indeterminate")
-        self.progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+
+        prog = ttk.Frame(parent)
+        prog.pack(fill=tk.X, padx=10, pady=(6, 10))
+        self.progress = ttk.Progressbar(prog, mode="determinate", maximum=100, value=0)
+        self.progress.pack(fill=tk.X, padx=5)
+        self.progress_label = ttk.Label(prog, textvariable=self.progress_text)
+        self.progress_label.pack(anchor=tk.W, padx=5, pady=(2, 0))
 
     def _build_launch_tab(self, parent):
         ttk.Label(parent, text="Paths to LingBot-Map-v2 installation (required for reconstruction):").pack(anchor=tk.W, padx=10, pady=5)
@@ -199,81 +222,236 @@ class BladeMapperApp(tk.Tk):
         self.log.configure(state=tk.DISABLED)
         self.update_idletasks()
 
+    def _on_ui(self, callback):
+        """Queue callback for the Tk thread. Workers must not touch widgets."""
+        self._ui_queue.put(callback)
+
+    def _schedule_drain(self):
+        try:
+            if self.winfo_exists():
+                self._drain_after = self.after(30, self._drain_ui_queue)
+        except tk.TclError:
+            self._drain_after = None
+
+    def _drain_ui_queue(self):
+        self._drain_after = None
+        try:
+            while True:
+                callback = self._ui_queue.get_nowait()
+                try:
+                    callback()
+                except tk.TclError:
+                    pass
+        except queue.Empty:
+            pass
+        self._schedule_drain()
+
+    def destroy(self):
+        after_id = self._drain_after
+        self._drain_after = None
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        super().destroy()
+
+    def _apply_progress(self, snap):
+        if str(self.progress.cget("mode")) != "determinate":
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=100)
+        if snap.get("finished"):
+            value = 100
+        elif snap["percent"] is None:
+            value = 0
+        else:
+            value = snap["percent"]
+        self.progress.configure(value=value)
+        self.progress_text.set(snap["label"])
+
+    def _publish(self, done, total, start, *, force=False):
+        snap = progress_snapshot(done, total, time.monotonic() - start)
+        now = time.monotonic()
+        if (
+            not force
+            and snap["percent"] == self._last_percent
+            and (now - self._last_post) < 0.05
+        ):
+            return
+        self._last_post = now
+        self._last_percent = snap["percent"]
+        self._on_ui(lambda s=snap: self._apply_progress(s))
+
     def _start_process(self):
         if not PREPROCESS_OK:
             messagebox.showerror("Missing Dependencies", "Preprocessor not available. Check log.")
             return
-        if not self.video_path.get() and not self.images_dir.get():
+        video = self.video_path.get().strip()
+        images = self.images_dir.get().strip()
+        output = self.output_dir.get().strip()
+        if not video and not images:
             messagebox.showwarning("No Input", "Select a video or image folder.")
             return
-        out = self.output_dir.get()
-        if not out:
+        if not output:
             messagebox.showwarning("No Output", "Choose an output folder.")
             return
+        try:
+            interval = float(self.interval.get())
+            views = int(self.views.get())
+            fov = float(self.fov.get())
+            max_frames = int(self.max_frames.get())
+        except (tk.TclError, ValueError):
+            messagebox.showerror(
+                "Invalid options",
+                "Interval, views, FOV, and max frames must be numbers.",
+            )
+            return
+        if interval < 0:
+            messagebox.showerror("Invalid options", "Frame interval cannot be negative.")
+            return
+
+        options = {
+            "video": video,
+            "images": images,
+            "output": output,
+            "interval": interval,
+            "views": max(1, views),
+            "fov": fov,
+            "max_frames": max_frames if max_frames > 0 else None,
+            "equirect": bool(self.equirect.get()),
+        }
+        if options["equirect"] and not HAS_PY360:
+            self._log(
+                "py360convert is not installed; saving original frames without perspective views."
+            )
 
         self.process_btn.configure(state=tk.DISABLED)
-        self.progress.start(10)
-        threading.Thread(target=self._do_process, daemon=True).start()
+        self.progress.stop()
+        self.progress.configure(mode="determinate", maximum=100, value=0)
+        self.progress_text.set("Starting…")
+        self._last_post = 0.0
+        self._last_percent = None
+        self._worker = threading.Thread(
+            target=self._do_process, args=(options,), daemon=True
+        )
+        self._worker.start()
 
-    def _do_process(self):
+    def _do_process(self, options):
+        out_dir = Path(options["output"])
+        saved = 0
+        skipped = 0
         try:
-            out_dir = Path(self.output_dir.get())
             out_dir.mkdir(parents=True, exist_ok=True)
-            self._log(f"Processing to {out_dir} …")
+            self._on_ui(lambda: self._log(f"Processing to {out_dir} …"))
+            use_equirect = bool(options["equirect"] and HAS_PY360)
+            per_source = options["views"] if use_equirect else 1
 
-            count = 0
-            if self.video_path.get():
-                for raw_idx, ts, frame in extract_frames_from_video(
-                    self.video_path.get(),
-                    interval_sec=self.interval.get(),
-                    max_frames=self.max_frames.get() or None,
-                ):
-                    if self.equirect.get() and HAS_PY360:
-                        views = equirect_to_perspectives(
-                            frame,
-                            views=self.views.get(),
-                            fov=self.fov.get(),
-                            out_size=(288, 512),
-                        )
-                        for v_i, pers in enumerate(views):
-                            Image.fromarray(pers).save(out_dir / f"frame_{count:06d}.png")
-                            count += 1
-                    else:
-                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        Image.fromarray(rgb).save(out_dir / f"frame_{count:06d}.png")
-                        count += 1
+            if options["video"]:
+                meta = probe_video_metadata(options["video"])
+                step = frame_sample_step(meta["fps"], options["interval"])
+                source_total = count_sampled_frames(
+                    meta["frame_count"],
+                    meta["fps"],
+                    options["interval"],
+                    options["max_frames"],
+                )
+                self._on_ui(lambda m=meta, s=step: self._log(
+                    f"Video metadata: {m['frame_count']} frames, "
+                    f"{m['fps']:.3f} fps, keeping every {s} frame(s)."
+                ))
+                images = []
             else:
-                # Image folder path – simple copy/convert
-                src = Path(self.images_dir.get())
-                exts = {".jpg", ".jpeg", ".png", ".bmp"}
-                images = sorted([p for p in src.iterdir() if p.suffix.lower() in exts])
-                for img_path in images:
-                    bgr = cv2.imread(str(img_path))
-                    if bgr is None:
-                        continue
-                    if self.equirect.get() and HAS_PY360:
-                        views = equirect_to_perspectives(
-                            bgr,
-                            views=self.views.get(),
-                            fov=self.fov.get(),
-                            out_size=(288, 512),
-                        )
-                        for v_i, pers in enumerate(views):
-                            Image.fromarray(pers).save(out_dir / f"frame_{count:06d}.png")
-                            count += 1
-                    else:
-                        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                        Image.fromarray(rgb).save(out_dir / f"frame_{count:06d}.png")
-                        count += 1
+                images = list_input_images(options["images"])
+                source_total = len(images)
 
-            self._log(f"Done. Saved {count} RGB frames to {out_dir}")
-            messagebox.showinfo("Success", f"Processed {count} frames.\nOutput: {out_dir}")
-        except Exception as e:
-            self._log(f"ERROR: {e}")
-            messagebox.showerror("Processing Failed", str(e))
-        finally:
+            output_total = output_frame_total(source_total, per_source)
+            if output_total is None:
+                self._on_ui(lambda: self._log(
+                    "Video frame count is unavailable. Counting frames without a total."
+                ))
+            else:
+                self._on_ui(lambda n=output_total: self._log(f"Estimated {n} output frames."))
+
+            start = time.monotonic()
+            self._publish(0, output_total, start, force=True)
+
+            def iter_frames():
+                if options["video"]:
+                    for _idx, _ts, frame in extract_frames_from_video(
+                        options["video"],
+                        interval_sec=options["interval"],
+                        max_frames=options["max_frames"],
+                    ):
+                        yield frame
+                else:
+                    for img_path in images:
+                        bgr = cv2.imread(str(img_path))
+                        if bgr is None:
+                            self._on_ui(lambda p=img_path: self._log(
+                                f"Skipped unreadable image: {p}"
+                            ))
+                            yield None
+                        else:
+                            yield bgr
+
+            for frame in iter_frames():
+                if frame is None:
+                    skipped += 1
+                    continue
+                if use_equirect:
+                    views = equirect_to_perspectives(
+                        frame,
+                        views=options["views"],
+                        fov=options["fov"],
+                        out_size=(288, 512),
+                    )
+                    for pers in views:
+                        Image.fromarray(pers).save(out_dir / f"frame_{saved:06d}.png")
+                        saved += 1
+                        self._publish(saved, output_total, start)
+                else:
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    Image.fromarray(rgb).save(out_dir / f"frame_{saved:06d}.png")
+                    saved += 1
+                    self._publish(saved, output_total, start)
+
+            final_total = output_total if output_total is not None else saved
+            snap = progress_snapshot(
+                saved, final_total, time.monotonic() - start, finished=True
+            )
+            self._on_ui(lambda s=snap, n=saved, sk=skipped: self._process_succeeded(
+                n, out_dir, s, sk
+            ))
+        except Exception as exc:
+            self._on_ui(lambda msg=str(exc): self._process_failed(msg))
+
+    def _process_succeeded(self, saved, out_dir, snap, skipped):
+        self._apply_progress(snap)
+        self.process_btn.configure(state=tk.NORMAL)
+        self._log(f"Done. Saved {saved} RGB frames to {out_dir}")
+        extra = ""
+        if skipped:
+            extra = f"\n{skipped} unreadable images were skipped."
+            self._log(extra.strip())
+        messagebox.showinfo(
+            "Success",
+            f"Processed {saved} frames.\nOutput: {out_dir}{extra}",
+        )
+
+    def _process_failed(self, message):
+        try:
             self.progress.stop()
-            self.process_btn.configure(state=tk.NORMAL)
+            self.progress.configure(mode="determinate")
+        except tk.TclError:
+            return
+        previous = self.progress_text.get()
+        if previous in ("Idle", "Starting…", ""):
+            self.progress_text.set("Failed")
+        else:
+            self.progress_text.set(f"Failed — {previous}")
+        self.process_btn.configure(state=tk.NORMAL)
+        self._log(f"ERROR: {message}")
+        messagebox.showerror("Processing Failed", message)
 
     def _run_inference(self):
         self._launch_lingbot("infer.py")
