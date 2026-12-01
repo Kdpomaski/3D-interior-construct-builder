@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.log
+
+# Generated output folders (frames, reconstruction, viewer exports)
+blade_frames/
+frames/
+output/
+outputs/
+reconstruction/
+rgb_frames/
+exports/
+infer_*/
+viewer_*/

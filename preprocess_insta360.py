@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Wind Blade Mapping Preprocessor for LingBot-Map-v2
+Zeitview Internal 3D preprocessor for LingBot-Map-v2
 
 Extracts RGB frames from Insta360 (or any) video and optionally generates
 perspective views from equirectangular 360° frames.
@@ -29,6 +29,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from run_progress import frame_sample_step
+
 try:
     import py360convert
     HAS_PY360 = True
@@ -45,7 +47,7 @@ def extract_frames_from_video(video_path: str, interval_sec: float = 1.0, max_fr
         raise RuntimeError(f"Cannot open video: {video_path}")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frame_interval = max(1, int(round(fps * interval_sec)))
+    frame_interval = frame_sample_step(fps, interval_sec)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     idx = 0
@@ -63,6 +65,23 @@ def extract_frames_from_video(video_path: str, interval_sec: float = 1.0, max_fr
         idx += 1
     cap.release()
     print(f"Extracted {yielded} frames from {video_path} (fps≈{fps:.1f}, interval≈{interval_sec}s)")
+
+
+def probe_video_metadata(video_path):
+    """Return fps and frame_count reported by the container.
+
+    frame_count is 0 when the decoder cannot report a length. Callers treat
+    that as an unknown total and count frames as they are saved.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {video_path}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    finally:
+        cap.release()
+    return {"fps": fps, "frame_count": frame_count}
 
 
 def equirect_to_perspectives(equi_bgr: np.ndarray, views: int = 4, fov: float = 90.0,
