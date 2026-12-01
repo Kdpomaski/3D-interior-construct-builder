@@ -23,11 +23,18 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 
 from branding import APP_NAME, CREDIT_LINE, CREDIT_NOTICE
 from run_progress import (
+    build_lingbot_command,
     count_sampled_frames,
+    default_frames_dir,
+    default_reconstruction_dir,
     frame_sample_step,
+    fresh_child_dir,
     list_input_images,
+    load_settings,
     output_frame_total,
+    prefer_saved_dir,
     progress_snapshot,
+    save_settings,
 )
 
 # Try to import preprocessor
@@ -54,12 +61,24 @@ class BladeMapperApp(tk.Tk):
         self.minsize(820, 700)
 
         # State
+        saved_settings = load_settings()
         self.video_path = tk.StringVar()
         self.images_dir = tk.StringVar()
-        self.output_dir = tk.StringVar(value=str(Path.home() / "blade_frames"))
+        self.output_dir = tk.StringVar(
+            value=prefer_saved_dir(
+                saved_settings.get("frames_output_dir"), default_frames_dir()
+            )
+        )
+        self.reconstruction_output_dir = tk.StringVar(
+            value=prefer_saved_dir(
+                saved_settings.get("reconstruction_output_dir"),
+                default_reconstruction_dir(),
+            )
+        )
         self.checkpoint = tk.StringVar()
         self.config_path = tk.StringVar()
         self.lingbot_dir = tk.StringVar()
+        self.recon_status_text = tk.StringVar(value="Idle")
 
         self.equirect = tk.BooleanVar(value=True)
         self.interval = tk.DoubleVar(value=1.0)
@@ -76,6 +95,8 @@ class BladeMapperApp(tk.Tk):
 
         self._build_ui()
         self._schedule_drain()
+        self.output_dir.trace_add("write", self._save_output_settings)
+        self.reconstruction_output_dir.trace_add("write", self._save_output_settings)
         self._log(f"{APP_NAME} ready. Select a video or image folder to begin.")
 
         if not PREPROCESS_OK:
@@ -184,10 +205,44 @@ class BladeMapperApp(tk.Tk):
         ttk.Entry(f3, textvariable=self.config_path, width=70).pack(side=tk.LEFT, padx=5, pady=5)
         ttk.Button(f3, text="Browse…", command=self._browse_config).pack(side=tk.LEFT, padx=5)
 
+        recon = ttk.LabelFrame(
+            parent,
+            text="Reconstruction Output Folder (inference results, meshes, viewer exports)",
+        )
+        recon.pack(fill=tk.X, padx=10, pady=5)
+        ttk.Entry(recon, textvariable=self.reconstruction_output_dir, width=70).pack(
+            side=tk.LEFT, padx=5, pady=5
+        )
+        ttk.Button(recon, text="Browse…", command=self._browse_reconstruction).pack(
+            side=tk.LEFT, padx=5
+        )
+
+        ttk.Label(
+            parent,
+            text=(
+                "Each inference run writes a new subfolder of predictions here "
+                "(LingBot-Map-v2 requires a new folder per run). "
+                "The viewer writes screenshots, GLB meshes, and videos into a new subfolder. "
+                "The folder is created if it is missing, and the last choice is remembered."
+            ),
+            wraplength=840,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=10, pady=(0, 4))
+
         btn_frame = ttk.Frame(parent)
-        btn_frame.pack(fill=tk.X, padx=10, pady=15)
-        ttk.Button(btn_frame, text="Run Inference (infer.py)", command=self._run_inference).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="Launch Interactive Viewer (demo.py)", command=self._run_demo).pack(side=tk.LEFT, padx=5)
+        btn_frame.pack(fill=tk.X, padx=10, pady=10)
+        self.infer_btn = ttk.Button(
+            btn_frame, text="Run Inference (infer.py)", command=self._run_inference
+        )
+        self.infer_btn.pack(side=tk.LEFT, padx=5)
+        self.viewer_btn = ttk.Button(
+            btn_frame, text="Launch Interactive Viewer (demo.py)", command=self._run_demo
+        )
+        self.viewer_btn.pack(side=tk.LEFT, padx=5)
+
+        ttk.Label(
+            parent, textvariable=self.recon_status_text, wraplength=840, justify=tk.LEFT
+        ).pack(anchor=tk.W, padx=10, pady=(0, 4))
 
         ttk.Label(parent, text="Note: Reconstruction requires a CUDA 12.8 GPU and the LingBot environment.\n"
                                "The viewer opens in your browser at http://localhost:8080").pack(anchor=tk.W, padx=10, pady=5)
@@ -211,6 +266,22 @@ class BladeMapperApp(tk.Tk):
         path = filedialog.askdirectory(title="Select Output Folder")
         if path:
             self.output_dir.set(path)
+
+    def _browse_reconstruction(self):
+        path = filedialog.askdirectory(title="Select Reconstruction Output Folder")
+        if path:
+            self.reconstruction_output_dir.set(path)
+
+    def _save_output_settings(self, *_args):
+        try:
+            save_settings(
+                {
+                    "frames_output_dir": self.output_dir.get().strip(),
+                    "reconstruction_output_dir": self.reconstruction_output_dir.get().strip(),
+                }
+            )
+        except OSError as exc:
+            self._log(f"Could not remember output folders: {exc}")
 
     def _browse_lingbot(self):
         path = filedialog.askdirectory(title="LingBot-Map-v2 root directory")
@@ -481,40 +552,128 @@ class BladeMapperApp(tk.Tk):
         self._launch_lingbot("demo.py")
 
     def _launch_lingbot(self, script):
-        lingbot = self.lingbot_dir.get()
-        ckpt = self.checkpoint.get()
-        cfg = self.config_path.get()
-        images = self.output_dir.get()
+        lingbot = self.lingbot_dir.get().strip()
+        ckpt = self.checkpoint.get().strip()
+        cfg = self.config_path.get().strip()
+        images = self.output_dir.get().strip()
+        recon_parent = self.reconstruction_output_dir.get().strip()
 
-        if not all([lingbot, ckpt, cfg, images]):
-            messagebox.showwarning("Missing Paths", "Set LingBot directory, checkpoint, config, and output frames folder.")
+        if not all([lingbot, ckpt, cfg, images, recon_parent]):
+            messagebox.showwarning(
+                "Missing Paths",
+                "Set the LingBot-Map-v2 directory, checkpoint, config, frame folder, "
+                "and reconstruction output folder.",
+            )
             return
 
-        script_path = Path(lingbot) / script
+        lingbot_path = Path(lingbot).expanduser()
+        script_path = lingbot_path / script
         if not script_path.exists():
-            messagebox.showerror("Script Missing", f"{script} not found in {lingbot}")
+            messagebox.showerror("Script Missing", f"{script} not found in {lingbot_path}")
             return
 
-        cmd = [
-            sys.executable, str(script_path),
-            "--checkpoint", ckpt,
-            "--config", cfg,
-            "--images", images,
-        ]
-        if script == "demo.py":
-            cmd.extend(["--port", "8080"])
+        try:
+            if script == "infer.py":
+                run_dir = fresh_child_dir(recon_parent, "infer")
+                cmd = build_lingbot_command(
+                    sys.executable,
+                    script_path.resolve(),
+                    Path(ckpt).expanduser().resolve(),
+                    Path(cfg).expanduser().resolve(),
+                    Path(images).expanduser().resolve(),
+                    output_dir=run_dir.resolve(),
+                )
+                cwd = str(lingbot_path)
+                button = self.infer_btn
+                kind = "Inference"
+            else:
+                run_dir = fresh_child_dir(recon_parent, "viewer")
+                run_dir.mkdir(parents=True, exist_ok=True)
+                cmd = build_lingbot_command(
+                    sys.executable,
+                    script_path.resolve(),
+                    Path(ckpt).expanduser().resolve(),
+                    Path(cfg).expanduser().resolve(),
+                    Path(images).expanduser().resolve(),
+                    port=8080,
+                )
+                cwd = str(run_dir)
+                button = self.viewer_btn
+                kind = "Viewer"
+        except OSError as exc:
+            messagebox.showerror("Output Folder", str(exc))
+            self._log(f"Could not prepare the output folder: {exc}")
+            return
 
         self._log(f"Launching: {' '.join(cmd)}")
+        self._log(f"Output folder: {run_dir}")
         try:
-            # Run in a new process; do not block the GUI
-            subprocess.Popen(cmd, cwd=lingbot)
-            if script == "demo.py":
-                messagebox.showinfo("Viewer", "Interactive viewer starting.\nOpen http://localhost:8080 in your browser.")
-            else:
-                messagebox.showinfo("Inference", "Inference started. Check the terminal/console for progress.")
-        except Exception as e:
-            messagebox.showerror("Launch Failed", str(e))
-            self._log(f"Launch error: {e}")
+            proc = subprocess.Popen(cmd, cwd=cwd)
+        except Exception as exc:
+            messagebox.showerror("Launch Failed", str(exc))
+            self._log(f"Launch error: {exc}")
+            return
+
+        button.configure(state=tk.DISABLED)
+        if kind == "Inference":
+            self.recon_status_text.set(
+                f"Inference running. Results will be saved to {run_dir}"
+            )
+        else:
+            self.recon_status_text.set(
+                "Viewer running. Screenshots, GLB meshes, and videos save to "
+                f"{run_dir}"
+            )
+        self._run_thread = threading.Thread(
+            target=self._watch_run,
+            args=(proc, kind, run_dir, button),
+            daemon=True,
+        )
+        self._run_thread.start()
+        if kind == "Viewer":
+            messagebox.showinfo(
+                "Viewer",
+                "Interactive viewer starting.\n"
+                "Open http://localhost:8080 in your browser.\n\n"
+                "Screenshots, GLB meshes, and videos use the paths in the viewer. "
+                "Relative names such as screenshot.png, export.glb, and "
+                f"output_pointcloud.mp4 are saved in:\n{run_dir}",
+            )
+
+    def _watch_run(self, proc, kind, run_dir, button):
+        error = None
+        code = None
+        try:
+            code = proc.wait()
+        except Exception as exc:
+            error = str(exc)
+        self._on_ui(
+            lambda c=code, e=error: self._on_run_finished(kind, run_dir, c, e, button)
+        )
+
+    def _on_run_finished(self, kind, run_dir, code, error, button):
+        try:
+            button.configure(state=tk.NORMAL)
+        except tk.TclError:
+            return
+        if error:
+            text = f"{kind} failed: {error}\nOutput folder:\n{run_dir}"
+        elif code == 0 and kind == "Inference":
+            text = f"Inference finished. Results saved to:\n{run_dir}"
+        elif code == 0:
+            text = (
+                "Viewer closed. Screenshots, GLB meshes, and videos were saved to:\n"
+                f"{run_dir}"
+            )
+        else:
+            text = f"{kind} exited with code {code}.\nOutput folder:\n{run_dir}"
+        flat = " ".join(text.splitlines())
+        self.recon_status_text.set(flat)
+        self._log(flat)
+        if error or code != 0:
+            messagebox.showerror(kind, text)
+        else:
+            messagebox.showinfo(kind, text)
 
 
 def main():

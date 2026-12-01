@@ -10,12 +10,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run_progress import (
+    build_lingbot_command,
     count_sampled_frames,
     format_duration,
     frame_sample_step,
+    fresh_child_dir,
     list_input_images,
+    load_settings,
     output_frame_total,
+    prefer_saved_dir,
     progress_snapshot,
+    save_settings,
+    settings_file_path,
 )
 
 
@@ -76,6 +82,124 @@ class CreditTests(unittest.TestCase):
             "Reconstruction powered by LingBot-Map-v2 (CC BY-NC 4.0)", notice
         )
         self.assertIn("Model license: CC BY-NC 4.0 (non-commercial).", notice)
+
+
+class OutputFolderTests(unittest.TestCase):
+    def test_settings_roundtrip_and_platform_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            save_settings({"frames_output_dir": "C:/frames"}, path)
+            self.assertEqual(load_settings(path)["frames_output_dir"], "C:/frames")
+            path.write_text("{", encoding="utf-8")
+            self.assertEqual(load_settings(path), {})
+        self.assertEqual(prefer_saved_dir("  D:/out  ", "/default"), "D:/out")
+        self.assertEqual(prefer_saved_dir("  ", "/default"), "/default")
+        self.assertEqual(prefer_saved_dir(None, "/default"), "/default")
+        windows = settings_file_path(
+            "nt",
+            {"APPDATA": "C:/Users/me/AppData/Roaming"},
+            home="C:/Users/me",
+        )
+        self.assertEqual(
+            windows,
+            Path("C:/Users/me/AppData/Roaming/ZeitviewInternal3D/settings.json"),
+        )
+        posix = settings_file_path("posix", {}, home=Path("/tmp/home"))
+        self.assertEqual(
+            posix, Path("/tmp/home/.config/ZeitviewInternal3D/settings.json")
+        )
+        custom = settings_file_path(
+            "posix", {"XDG_CONFIG_HOME": "/tmp/xdg"}, home=Path("/tmp/home")
+        )
+        self.assertEqual(
+            custom, Path("/tmp/xdg/ZeitviewInternal3D/settings.json")
+        )
+
+    def test_fresh_child_and_infer_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "reconstruction"
+            first = fresh_child_dir(parent, "infer")
+            self.assertTrue(parent.is_dir())
+            self.assertFalse(first.exists())
+            self.assertEqual(first.parent, parent)
+            first.mkdir()
+            second = fresh_child_dir(parent, "infer")
+            self.assertNotEqual(first, second)
+            self.assertFalse(second.exists())
+        command = build_lingbot_command(
+            "python",
+            "infer.py",
+            "model.pt",
+            "config.json",
+            "frames",
+            output_dir="reconstruction/infer_1",
+        )
+        self.assertEqual(
+            command,
+            [
+                "python",
+                "infer.py",
+                "--checkpoint",
+                "model.pt",
+                "--config",
+                "config.json",
+                "--images",
+                "frames",
+                "--output",
+                "reconstruction/infer_1",
+            ],
+        )
+        viewer = build_lingbot_command(
+            "python",
+            "demo.py",
+            "model.pt",
+            "config.json",
+            "frames",
+            port=8080,
+        )
+        self.assertNotIn("--output", viewer)
+        self.assertEqual(viewer[-2:], ["--port", "8080"])
+
+    def test_new_window_loads_saved_output_folders(self):
+        if not os.environ.get("DISPLAY"):
+            self.skipTest("DISPLAY is not set")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config"
+            frames = str(Path(tmp) / "saved_frames")
+            recon = str(Path(tmp) / "saved_recon")
+            save_settings(
+                {
+                    "frames_output_dir": frames,
+                    "reconstruction_output_dir": recon,
+                },
+                config / "ZeitviewInternal3D" / "settings.json",
+            )
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = str(config)
+            env["APPDATA"] = str(config)
+            code = (
+                "from blade_mapper_gui import BladeMapperApp\n"
+                "app = BladeMapperApp()\n"
+                "app.withdraw()\n"
+                "print(app.output_dir.get())\n"
+                "print(app.reconstruction_output_dir.get())\n"
+                "app.destroy()\n"
+            )
+            result = __import__("subprocess").run(
+                [sys.executable, "-c", code],
+                cwd=str(Path(__file__).resolve().parent),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                result.stderr,
+            )
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            self.assertEqual(lines[-2:], [frames, recon])
 
 
 class DurationTests(unittest.TestCase):
@@ -260,6 +384,13 @@ class GuiProgressTests(unittest.TestCase):
         )
         cls._orig_py360 = gui.HAS_PY360
         cls._orig_equirect = gui.equirect_to_perspectives
+        cls._config = tempfile.TemporaryDirectory()
+        cls._prev_env = {
+            "XDG_CONFIG_HOME": os.environ.get("XDG_CONFIG_HOME"),
+            "APPDATA": os.environ.get("APPDATA"),
+        }
+        os.environ["XDG_CONFIG_HOME"] = cls._config.name
+        os.environ["APPDATA"] = cls._config.name
         cls.app = gui.BladeMapperApp()
         cls.app.withdraw()
 
@@ -268,13 +399,24 @@ class GuiProgressTests(unittest.TestCase):
         gui = getattr(cls, "gui", None)
         app = getattr(cls, "app", None)
         if app is not None:
-            worker = getattr(app, "_worker", None)
-            if worker is not None:
-                worker.join(timeout=5)
+            for thread_name in ("_worker", "_run_thread"):
+                worker = getattr(app, thread_name, None)
+                if worker is not None:
+                    worker.join(timeout=5)
             try:
                 app.destroy()
             except Exception:
                 pass
+        prev = getattr(cls, "_prev_env", None)
+        if prev:
+            for key, value in prev.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        config = getattr(cls, "_config", None)
+        if config is not None:
+            config.cleanup()
         if gui is None:
             return
         gui.messagebox.showinfo = cls._orig_info
@@ -318,6 +460,91 @@ class GuiProgressTests(unittest.TestCase):
         self.assertIn("https://github.com/Robbyant/lingbot-map-v2", CREDIT_LINE)
         self.assertIn("without warranties", CREDIT_LINE)
         self.assertIn("Model license: CC BY-NC 4.0 (non-commercial).", CREDIT_NOTICE)
+
+    def test_default_output_folders_are_remembered(self):
+        from run_progress import default_frames_dir, default_reconstruction_dir
+
+        self.assertEqual(
+            default_frames_dir(), Path.home() / "ZeitviewInternal3D" / "frames"
+        )
+        self.assertEqual(
+            default_reconstruction_dir(),
+            Path.home() / "ZeitviewInternal3D" / "reconstruction",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = str(Path(tmp) / "my_frames")
+            recon = str(Path(tmp) / "my_recon")
+            self.app.output_dir.set(frames)
+            self.app.reconstruction_output_dir.set(recon)
+            saved = load_settings()
+            self.assertEqual(saved.get("frames_output_dir"), frames)
+            self.assertEqual(saved.get("reconstruction_output_dir"), recon)
+
+    def test_reconstruction_writes_into_the_chosen_folder_and_reports_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lingbot = root / "lingbot"
+            lingbot.mkdir()
+            (lingbot / "infer.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv\n"
+                "out = Path(args[args.index('--output') + 1])\n"
+                "out.mkdir(parents=True)\n"
+                "(out / 'manifest.json').write_text('ok', encoding='utf-8')\n"
+                "(out / 'frame.npz').write_bytes(b'npz')\n",
+                encoding="utf-8",
+            )
+            (lingbot / "demo.py").write_text(
+                "from pathlib import Path\n"
+                "Path('screenshot.png').write_bytes(b'png')\n"
+                "Path('export.glb').write_text('mesh', encoding='utf-8')\n"
+                "Path('output_pointcloud.mp4').write_bytes(b'mp4')\n",
+                encoding="utf-8",
+            )
+            (root / "model.pt").write_text("weights", encoding="utf-8")
+            (root / "config.json").write_text("{}", encoding="utf-8")
+            frames = root / "frames"
+            frames.mkdir()
+            recon = root / "recon"
+            app = self._app()
+            app.lingbot_dir.set(str(lingbot))
+            app.checkpoint.set(str(root / "model.pt"))
+            app.config_path.set(str(root / "config.json"))
+            app.output_dir.set(str(frames))
+            app.reconstruction_output_dir.set(str(recon))
+            self.messages.clear()
+            app._run_inference()
+            self._pump_until(
+                app,
+                lambda: "disabled" not in str(app.infer_btn.cget("state"))
+                and "Results saved to" in app.recon_status_text.get(),
+            )
+            manifests = list(recon.glob("infer_*/manifest.json"))
+            self.assertEqual(len(manifests), 1)
+            run_dir = manifests[0].parent
+            self.assertTrue((run_dir / "frame.npz").is_file())
+            self.assertIn(str(run_dir), app.recon_status_text.get())
+            info = " ".join(msg for kind, _title, msg in self.messages if kind == "info")
+            self.assertIn(str(run_dir), info)
+            self.assertFalse(run_dir == recon)
+
+            self.messages.clear()
+            app._run_demo()
+            self._pump_until(
+                app,
+                lambda: "disabled" not in str(app.viewer_btn.cget("state"))
+                and "were saved to" in app.recon_status_text.get(),
+            )
+            exports = list(recon.glob("viewer_*/export.glb"))
+            self.assertEqual(len(exports), 1)
+            viewer_dir = exports[0].parent
+            self.assertTrue((viewer_dir / "screenshot.png").is_file())
+            self.assertTrue((viewer_dir / "output_pointcloud.mp4").is_file())
+            self.assertIn(str(viewer_dir), app.recon_status_text.get())
+            shown = " ".join(msg for _kind, _title, msg in self.messages)
+            self.assertIn(str(viewer_dir), shown)
+            self.assertIn("http://localhost:8080", shown)
 
     def test_bar_starts_determinate_and_unknown_total_stays_at_zero_until_done(self):
         app = self._app()

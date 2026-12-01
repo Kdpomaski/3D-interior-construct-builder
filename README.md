@@ -16,13 +16,14 @@ The window opens with two tabs:
 1. **Input & Process**  
    - Select an Insta360 video (or a folder of images).  
    - Enable “360° equirectangular” to generate multiple perspective views per frame.  
-   - Choose output folder and click **Process Frames**.  
+   - Choose an output folder and click **Process Frames**. The folder is created if it is missing. The default is a ZeitviewInternal3D folder in your home directory, and the last folder is remembered.  
    - The progress bar shows percent complete, frames done / total, and estimated time remaining. If a video does not report its length, the label counts saved frames and elapsed time until the run finishes at 100%.
 
 2. **Run Reconstruction**  
    - Point to your LingBot-Map-v2 directory, the model checkpoint (`model_weights.pt`), and `config.json`.  
+   - Choose a reconstruction output folder. Each inference run writes a new subfolder of results there (poses, depth, and the run manifest). Viewer screenshots, GLB meshes, and videos are saved in a new subfolder of the same folder. The folder is created if it is missing.  
    - Click **Run Inference** or **Launch Interactive Viewer**.  
-   - The viewer opens in your browser at `http://localhost:8080`.
+   - The viewer opens in your browser at `http://localhost:8080`. When a run finishes, the app shows the folder where results or exports were saved. The last frame folder and reconstruction folder are remembered.
 
 ## Requirements
 

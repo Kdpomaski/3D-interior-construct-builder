@@ -6,6 +6,9 @@ time-remaining labels can be checked without a display.
 
 from __future__ import annotations
 
+import json
+import os
+import time
 from pathlib import Path
 
 
@@ -187,6 +190,98 @@ def _coerce_total(total):
     if number < 0:
         return None
     return number
+
+
+def default_frames_dir() -> Path:
+    return Path.home() / "ZeitviewInternal3D" / "frames"
+
+
+def default_reconstruction_dir() -> Path:
+    return Path.home() / "ZeitviewInternal3D" / "reconstruction"
+
+
+def settings_file_path(platform=None, env=None, home=None) -> Path:
+    """Per-user settings file. Windows uses %APPDATA%; other systems use XDG."""
+    platform_name = os.name if platform is None else platform
+    environment = os.environ if env is None else env
+    home_dir = Path.home() if home is None else Path(home)
+    if platform_name == "nt":
+        base = Path(environment.get("APPDATA") or (home_dir / "AppData" / "Roaming"))
+    else:
+        base = Path(environment.get("XDG_CONFIG_HOME") or (home_dir / ".config"))
+    return base / "ZeitviewInternal3D" / "settings.json"
+
+
+def load_settings(path=None) -> dict:
+    settings_path = Path(path) if path is not None else settings_file_path()
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def save_settings(data, path=None) -> None:
+    settings_path = Path(path) if path is not None else settings_file_path()
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = settings_path.with_suffix(settings_path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    temporary.replace(settings_path)
+
+
+def prefer_saved_dir(saved, default) -> str:
+    if isinstance(saved, str) and saved.strip():
+        return saved.strip()
+    return str(default)
+
+
+def fresh_child_dir(parent, prefix) -> Path:
+    """Return a new folder path inside parent. The child is not created.
+
+    LingBot-Map-v2 rejects an inference output directory that already exists,
+    so the caller creates the directory only when the tool expects that.
+    """
+    parent_path = Path(parent)
+    parent_path.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    candidate = parent_path / f"{prefix}_{stamp}"
+    suffix = 2
+    while candidate.exists():
+        candidate = parent_path / f"{prefix}_{stamp}_{suffix}"
+        suffix += 1
+        if suffix > 10000:
+            raise RuntimeError(f"Could not allocate an output folder in {parent_path}")
+    return candidate
+
+
+def build_lingbot_command(
+    executable,
+    script_path,
+    checkpoint,
+    config,
+    images,
+    *,
+    output_dir=None,
+    port=None,
+):
+    """Argv for infer.py or demo.py. output_dir is the inference --output path."""
+    command = [
+        str(executable),
+        str(script_path),
+        "--checkpoint",
+        str(checkpoint),
+        "--config",
+        str(config),
+        "--images",
+        str(images),
+    ]
+    if output_dir is not None and str(output_dir) != "":
+        command.extend(["--output", str(output_dir)])
+    if port is not None:
+        command.extend(["--port", str(port)])
+    return command
 
 
 def _elapsed(elapsed_sec) -> float:
